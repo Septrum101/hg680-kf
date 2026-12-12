@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/dts-v1/;
+
+/*
+ * FiberHome HG680-KF (Hi3798MV320, 2 GiB LPDDR4), RAM bring-up on top of the
+ * HG680KD board files from HELPMEEADICE/HG680KD-Mainline.
+ *
+ * Everything below the model name is SoC-internal and was checked against this
+ * box's stock DTB: firmware memory reserve (0x53e0000, 8 MiB), TSENSOR
+ * (0xf8a23028), CPU PWM regulator (0xf8a23018), GMAC/FEPHY, Mali-450, eMMC and
+ * the RTL8761BTV-VAT on UART2 (identical firmware blobs, same rtkbt.conf).
+ */
+#include "hi3798mv320-fiberhome-hg680kd-arm64-all-2g-hdmi-bt-dvfs.dts"
+
+/ {
+	model = "FiberHome HG680KF (ARM64)";
+	compatible = "fiberhome,hg680kf", "fiberhome,hg680kd", "hisilicon,hi3798mv320";
+};
+
+/*
+ * The Mali runs from the core (DVDD) rail's boot-time duty, which the KD overlay
+ * keeps read-only, and its two OPPs (200/300 MHz) are accepted only if that rail
+ * already reads 896-1200 mV: the KD board reads 896.6 mV there.  This KF reads
+ * 894.6 mV (first RAM boot, 2026-12-05), so both OPPs were rejected ("Fatal error
+ * during devfreq init") and lima did not probe.  The vendor voltage model never
+ * goes below 810 mV for its 200/300 MHz points, so the rail is high enough; only
+ * the acceptance window is widened here.
+ */
+&gpu_opp {
+	opp-200000000 {
+		opp-microvolt = <897000 810000 1200000>;
+	};
+	opp-300000000 {
+		opp-microvolt = <897000 810000 1200000>;
+	};
+};
+
+/*
+ * The ethernet node gets no address here.  The stock U-Boot does not put one into the device tree
+ * (its image has no local-mac-address string), so with none in this file the GMAC driver takes a
+ * random address at every boot -- different on every box and on every boot.  Each box's own
+ * address is the first 17 bytes of its deviceinfo partition (the one the stock Android and its
+ * U-Boot use), and the Debian images set it from there at boot (tools/mainline/kf-mac, a systemd
+ * generator that writes a .link file); the rescue system does the same in its init.
+ * (Until 2026-12-10 one box's address was hard-coded here: every box that booted this kernel
+ * then had the same address.)
+ */
+
+/*
+ * The second USB socket.  The KD board file only describes the host controller at
+ * 0xf98a0000, whose root port 2 is one socket.  The other socket is on the chip's
+ * Host/Device-switchable controller (DWC3 at 0xf9890000, the "snps,dwc3" node of the
+ * stock device tree), which the KD port has no driver for: without this node a stick
+ * there powers up (VBUS is hard-wired) and is never seen (2026-12-06).  The three reset
+ * bits are set when the box comes out of reset (CRG 0xbc = 0x33, 0xb8 = 0x10131); the
+ * vendor's U-Boot clears them for its own `usb start` (0x30 and 0x10130).  Tried by
+ * netboot first: SanDisk Ultra Fit at 480 Mb/s and 20 MB/s, unplug and replug fine.
+ */
+&{/soc} {
+	usb@f9890000 {
+		compatible = "snps,dwc3";
+		reg = <0x0 0xf9890000 0x0 0x10000>;
+		interrupts = <GIC_SPI 63 IRQ_TYPE_LEVEL_HIGH>;
+		/* the stock node asks for a CRG clock; the driver only enables whatever is listed */
+		clocks = <&osc24m>;
+		clock-names = "ref";
+		resets = <&crg 0xbc 0>, <&crg 0xbc 1>, <&crg 0xb8 0>;
+		dr_mode = "host";
+		maximum-speed = "high-speed";
+		snps,usb2-lpm-disable;
+	};
+};
+
+/*
+ * The front LED: red on GPIO5_1, green on GPIO5_0, both lit by a low level.  The stock system
+ * drives them from scripts (/system/bin/opt/etc/setledcolor.sh in the stock system image): the
+ * direction register 0xf8004000+0x400 gets 0x3, the data register 0xf8004000+0x0c gets 0x1
+ * (GPIO5_0 = 1, GPIO5_1 = 0) for red, 0x2 (GPIO5_0 = 0) for green and 0x3 for off; nothing in
+ * the stock device tree names the pins.  The first experiment had the two swapped and the user
+ * saw it on the box (2026-12-06).  The
+ * block is the stock "gpio5" node (arm,pl061) without its interrupt, and the mainline PL061
+ * driver writes the same masked addresses as the vendor scripts (tried by netboot on the
+ * installed Debian first, 2026-12-06).  The red light is on from the start, as on a box without
+ * a network, until tools/mainline/kf-frontled.py takes over (green with a network, blinking
+ * with traffic); the triggers are there for /sys/class/leds.
+ */
+&{/soc} {
+	gpio5: gpio@f8004000 {
+		compatible = "arm,pl061", "arm,primecell";
+		arm,primecell-periphid = <0x0041061>;
+		reg = <0x0 0xf8004000 0x0 0x1000>;
+		clocks = <&uart_clock>;
+		clock-names = "apb_pclk";
+		gpio-controller;
+		#gpio-cells = <2>;
+	};
+};
+
+/ {
+	leds {
+		compatible = "gpio-leds";
+
+		led-red {
+			label = "red";
+			gpios = <&gpio5 1 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led-green {
+			label = "green";
+			gpios = <&gpio5 0 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+};

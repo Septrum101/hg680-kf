@@ -1,0 +1,64 @@
+#!/bin/sh
+# This box's own Ethernet address onto eth0: a systemd generator of the HG680-KF Debian images
+# (rootfs.sh installs it as /usr/lib/systemd/system-generators/kf-mac).
+#
+# The board file puts no address into the device tree -- until 2026-12-10 it held one box's, so
+# every box that booted that kernel ran with the same address -- and the stock U-Boot does not put
+# one there either (its image has no local-mac-address string), so the kernel's GMAC driver takes a
+# random address at every boot.  A box's own address, the one its stock Android and its U-Boot run
+# with, is the first item of its deviceinfo partition: 2 MiB at 22 MiB, ten text items of 0x60
+# bytes, the address first (the research folder's doc 04, section 11; its deviceinfo.py show reads it from a backup).
+#
+# systemd runs the generators before it loads the units at every boot, and again at every
+# daemon-reload.  This one reads the partition and writes a .link file for eth0 with that address
+# and no policy of its own.  udev applies .link files when it processes a network device -- at the
+# coldplug right after the generators ran, while the interface is still down, which is the only
+# time an address can be set -- and systemd-networkd then brings eth0 up (20-wired.network names
+# it), so the box is on the wire with the address it was given when it was made.
+#
+# Nothing is written when the partition cannot be read or does not hold an address: eth0 then
+# does not get the address of the box.  The kernel makes a random one up, and udevd of the image
+# replaces it at once with a stable one made on this system (Debian's 99-default.link asks for
+# MACAddressPolicy=persistent; seen in a container, 2026-12-10): the same at every boot of one
+# installed system, another one on each.  The system boots as before.  The exit status is always
+# 0: a generator that fails is logged, and that is all this has to say.  The one line it prints
+# goes to the journal.  By hand:
+#     KF_MAC_LINK=/tmp/70-kf-mac.link sh /usr/lib/systemd/system-generators/kf-mac; cat /tmp/70-kf-mac.link
+set -eu
+
+src=${KF_MAC_SOURCE:-/dev/mmcblk0p5}
+link=${KF_MAC_LINK:-/run/systemd/network/70-kf-mac.link}
+
+say() { printf 'kf-mac: %s\n' "$*" >&2; }
+drop() {     # nothing of the partition can be used: no .link file, one line to the journal, and on
+    rm -f "$link"
+    say "$*: eth0 gets an address made up on this system, not the one of the box"
+    exit 0
+}
+
+# The item: 17 characters, then the byte that ends it (the partition is zero behind what it holds)
+mac=$(dd if="$src" bs=1 count=17 2>/dev/null) || drop "cannot read the first item of $src"
+[ -n "$mac" ] || drop "the deviceinfo partition holds no address"
+[ "${#mac}" = 17 ] || drop "the first item of the deviceinfo partition is not 17 characters"
+[ "$(dd if="$src" bs=1 skip=17 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 00 ] \
+    || drop "the first item of the deviceinfo partition is longer than 17 characters"
+printf '%s' "$mac" | grep -Eq '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$' \
+    || drop "the first item of the deviceinfo partition is not an address"
+mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
+case $mac in
+    00:00:00:00:00:00|ff:ff:ff:ff:ff:ff) drop "the deviceinfo partition holds no address" ;;
+esac
+[ $((0x${mac%%:*} & 1)) = 0 ] || drop "$mac is a group address"
+
+mkdir -p "${link%/*}"
+cat >"$link" <<LINK
+# Written at every boot by /usr/lib/systemd/system-generators/kf-mac: this box's own address, from
+# the first item of its deviceinfo partition.  udev sets it on eth0 before the link is ever up.
+[Match]
+OriginalName=eth0
+
+[Link]
+MACAddressPolicy=none
+MACAddress=$mac
+LINK
+say "eth0 gets $mac, the address of the deviceinfo partition"

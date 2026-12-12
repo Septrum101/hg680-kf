@@ -1,0 +1,24 @@
+#!/bin/sh
+# /lib/modules/<the running kernel>/ for the kernel this image is started with: the list of the
+# modules built into it (tools/mainline/rootfs.sh), so that `modprobe zram` finds zram as built in
+# -- zram-tools starts its setup with that.  Runs ON the box at every boot, before zramswap.
+#
+# The image carries the list under the release name of the kernel it was made with
+# (/lib/modules/<release>).  A kernel with another release string finds nothing there: the debian
+# variant of a RAM test (its release ends in -debian), or a later version put on the box with
+# tools/mainline/install.py kernel.  Those get the same list here: this project's kernels are built
+# from one configuration, so what is built into them is the same.  Nothing to do when the directory
+# is there.
+set -eu
+
+rel=$(uname -r)
+dir=/lib/modules/$rel
+src=/usr/local/share/kf/modules
+[ -e "$dir/modules.builtin" ] && exit 0
+[ -s "$src/modules.builtin" ] && [ -s "$src/modules.builtin.modinfo" ] \
+    || { echo "kf-modules: $src has no list of the modules built into the kernel" >&2; exit 1; }
+mkdir -p "$dir"
+cp "$src/modules.builtin" "$src/modules.builtin.modinfo" "$dir/"
+: >"$dir/modules.order"             # none to order: every module is built in
+depmod -a "$rel"
+echo "kf-modules: /lib/modules/$rel made from the image's list of built-in modules"

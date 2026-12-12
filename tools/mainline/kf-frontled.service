@@ -1,0 +1,19 @@
+[Unit]
+Description=Front LED of the HG680-KF: red without a network, green with one, blinking with traffic
+# The devices come from the kernel (gpio-leds), which are there long before this point.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/kf-frontled.py
+Restart=always
+RestartSec=2
+# Nothing to protect: the daemon only reads /sys and /proc and writes two brightness files.
+ProtectSystem=strict
+ReadWritePaths=/sys/class/leds
+ProtectHome=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

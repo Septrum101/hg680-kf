@@ -1,0 +1,302 @@
+--- a/drivers/net/ethernet/hisilicon/hix5hd2_gmac.c
++++ b/drivers/net/ethernet/hisilicon/hix5hd2_gmac.c
+@@ -14,6 +14,7 @@
+ #include <linux/reset.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/clk.h>
++#include <linux/timer.h>
+ #include <linux/circ_buf.h>
+ 
+ #define STATION_ADDR_LOW		0x0000
+@@ -171,6 +172,7 @@
+ #define TX_RQ_INT_THRESHOLD		0x01
+ #define RX_BQ_IN_TIMEOUT		0x10000
+ #define TX_RQ_IN_TIMEOUT		0x50000
++#define HIX5HD2_REFILL_JIFFIES		HZ
+ 
+ #define MAC_MAX_FRAME_SIZE		1600
+ #define RX_DESC_NUM			1024
+@@ -275,6 +277,8 @@
+ 	struct mii_bus *bus;
+ 	struct napi_struct napi;
+ 	struct work_struct tx_timeout_task;
++	struct timer_list refill_timer;
++	unsigned int rx_next;		/* the buffer the next frame is expected in */
+ };
+ 
+ static inline struct hix5hd2_desc *hix5hd2_get_desc(struct hix5hd2_priv *priv,
+@@ -473,7 +477,16 @@
+ 		phy_print_status(phy);
+ 	}
+ }
++
++/* Runs when a refill could not be finished for want of memory: a poll then looks again. */
++static void hix5hd2_refill_expired(struct timer_list *t)
++{
++	struct hix5hd2_priv *priv = timer_container_of(priv, t, refill_timer);
+ 
++	if (netif_running(priv->netdev))
++		napi_schedule(&priv->napi);
++}
++
+ static void hix5hd2_rx_refill(struct hix5hd2_priv *priv)
+ {
+ 	struct hix5hd2_desc *desc;
+@@ -481,6 +494,7 @@
+ 	u32 start, end, num, pos, i;
+ 	u32 len = MAC_MAX_FRAME_SIZE;
+ 	dma_addr_t addr;
++	bool complete = true;
+ 
+ 	/* software write pointer */
+ 	start = readl_relaxed(priv->base + RX_FQ_WR_ADDR) >> priv->desc_shift;
+@@ -490,18 +504,24 @@
+ 
+ 	for (i = 0, pos = start; i < num; i++) {
+ 		if (priv->rx_skb[pos]) {
+-			break;
+-		} else {
+-			skb = netdev_alloc_skb(priv->netdev, len + 2);
+-			if (unlikely(skb == NULL))
+-				break;
+-			/* Hardware aligns RX DMA to 4 bytes + 2-byte header offset. */
+-			skb_reserve(skb, 2);
++			/* The hardware has taken this buffer and its frame is not back yet.
++			 * It keeps a few buffers ahead of the frames, so this is not a
++			 * lost one: it waits here for as long as no frame comes. */
++			break;
+ 		}
+ 
++		skb = netdev_alloc_skb(priv->netdev, len + 2);
++		if (unlikely(skb == NULL)) {
++			complete = false;
++			break;
++		}
++		/* Hardware aligns RX DMA to 4 bytes + 2-byte header offset. */
++		skb_reserve(skb, 2);
++
+ 		addr = dma_map_single(priv->dev, skb->data, len, DMA_FROM_DEVICE);
+ 		if (dma_mapping_error(priv->dev, addr)) {
+ 			dev_kfree_skb_any(skb);
++			complete = false;
+ 			break;
+ 		}
+ 
+@@ -518,6 +538,65 @@
+ 
+ 	if (pos != start)
+ 		writel_relaxed(pos << priv->desc_shift, priv->base + RX_FQ_WR_ADDR);
++
++	if (!complete)
++		mod_timer(&priv->refill_timer, jiffies + HIX5HD2_REFILL_JIFFIES);
++}
++
++/* The buffer a finished frame was written to.  The done descriptor carries the buffer's
++ * address, so the frame is found by it and not by the place it came back to.  -1 when no
++ * buffer of ours has that address. */
++static int hix5hd2_rx_slot(struct hix5hd2_priv *priv, u32 want, dma_addr_t addr)
++{
++	u32 i;
++
++	if (priv->rx_skb[want] &&
++	    addr == le32_to_cpu(hix5hd2_get_desc(priv, &priv->rx_fq, want)->buff_addr))
++		return want;
++
++	for (i = 0; i < RX_DESC_NUM; i++) {
++		if (i == want || !priv->rx_skb[i])
++			continue;
++		if (addr == le32_to_cpu(hix5hd2_get_desc(priv, &priv->rx_fq, i)->buff_addr))
++			return i;
++	}
++
++	return -1;
++}
++
++/* The hardware hands the buffers back in the order it takes them: the frame that comes back
++ * is expected in rx_next.  When it is in a later buffer instead, the buffers in between were
++ * taken and never returned -- the hardware dropped their frames.  A buffer that waits to be
++ * taken (between the read and the write pointer of the free queue) is never among them. */
++static void hix5hd2_rx_lost(struct hix5hd2_priv *priv, u32 want, u32 slot)
++{
++	struct net_device *dev = priv->netdev;
++	u32 rd = readl_relaxed(priv->base + RX_FQ_RD_ADDR) >> priv->desc_shift;
++	u32 wr = readl_relaxed(priv->base + RX_FQ_WR_ADDR) >> priv->desc_shift;
++	u32 waiting = (wr - rd) & (RX_DESC_NUM - 1);
++	u32 pos, lost = 0;
++
++	/* a frame in an earlier buffer than the expected one: nothing in between is lost */
++	if (((slot - want) & (RX_DESC_NUM - 1)) < RX_DESC_NUM / 2) {
++		for (pos = want; pos != slot; pos = dma_ring_incr(pos, RX_DESC_NUM)) {
++			struct sk_buff *skb = priv->rx_skb[pos];
++			dma_addr_t addr;
++
++			if (!skb || ((pos - rd) & (RX_DESC_NUM - 1)) < waiting)
++				continue;
++			addr = le32_to_cpu(hix5hd2_get_desc(priv, &priv->rx_fq, pos)->buff_addr);
++			priv->rx_skb[pos] = NULL;
++			dma_unmap_single(priv->dev, addr, MAC_MAX_FRAME_SIZE,
++					 DMA_FROM_DEVICE);
++			dev_kfree_skb_any(skb);
++			dev->stats.rx_dropped++;
++			lost++;
++		}
++	}
++
++	net_ratelimited_function(netdev_warn, dev,
++				 "rx queues out of step: a frame in buffer %u came back where %u was expected, %u taken and never returned\n",
++				 slot, want, lost);
+ }
+ 
+ static int hix5hd2_rx(struct net_device *dev, int limit)
+@@ -526,7 +605,8 @@
+ 	struct sk_buff *skb;
+ 	struct hix5hd2_desc *desc;
+ 	dma_addr_t addr;
+-	u32 start, end, num, pos, i, len;
++	u32 start, end, num, pos, i, len, want;
++	int slot;
+ 
+ 	/* software read pointer */
+ 	start = readl_relaxed(priv->base + RX_BQ_RD_ADDR) >> priv->desc_shift;
+@@ -538,18 +618,27 @@
+ 
+ 	/* ensure get updated desc */
+ 	rmb();
++	/* every descriptor looked at is consumed: a frame without a buffer costs its descriptor */
+ 	for (i = 0, pos = start; i < num; i++) {
+-		skb = priv->rx_skb[pos];
+-		if (unlikely(!skb)) {
+-			netdev_err(dev, "inconsistent rx_skb\n");
+-			break;
+-		}
+-		priv->rx_skb[pos] = NULL;
+-
+ 		desc = hix5hd2_get_desc(priv, &priv->rx_bq, pos);
++		addr = le32_to_cpu(desc->buff_addr);
+ 		len = (le32_to_cpu(desc->cmd) >> DESC_DATA_LEN_OFF) &
+ 		       DESC_DATA_MASK;
+-		addr = le32_to_cpu(desc->buff_addr);
++		want = priv->rx_next;
++		slot = hix5hd2_rx_slot(priv, want, addr);
++		if (unlikely(slot < 0)) {
++			net_ratelimited_function(netdev_err, dev,
++						 "rx frame written to a buffer that is not ours (%pad), dropped\n",
++						 &addr);
++			dev->stats.rx_dropped++;
++			goto next;
++		}
++		if (unlikely(slot != want))
++			hix5hd2_rx_lost(priv, want, slot);
++		priv->rx_next = dma_ring_incr(slot, RX_DESC_NUM);
++
++		skb = priv->rx_skb[slot];
++		priv->rx_skb[slot] = NULL;
+ 		dma_unmap_single(priv->dev, addr, MAC_MAX_FRAME_SIZE,
+ 				 DMA_FROM_DEVICE);
+ 
+@@ -619,8 +708,11 @@
+ 	for (i = 0, pos = start; i < num; i++) {
+ 		skb = priv->tx_skb[pos];
+ 		if (unlikely(!skb)) {
+-			netdev_err(dev, "inconsistent tx_skb\n");
+-			break;
++			/* a place the hardware finished that holds no packet of ours */
++			net_ratelimited_function(netdev_err, dev,
++						 "tx finished without a packet at %u\n", pos);
++			dev->stats.tx_errors++;
++			goto next;
+ 		}
+ 
+ 		pkts_compl++;
+@@ -637,6 +729,7 @@
+ 
+ 		priv->tx_skb[pos] = NULL;
+ 		dev_consume_skb_any(skb);
++next:
+ 		pos = dma_ring_incr(pos, TX_DESC_NUM);
+ 	}
+ 
+@@ -837,6 +930,8 @@
+ 	}
+ }
+ 
++static inline void hix5hd2_mac_core_reset(struct hix5hd2_priv *priv);
++
+ static int hix5hd2_net_open(struct net_device *dev)
+ {
+ 	struct hix5hd2_priv *priv = netdev_priv(dev);
+@@ -856,6 +951,15 @@
+ 		return ret;
+ 	}
+ 
++	/* The queues are set up anew at every open: the last close stopped the hardware with
++	 * its queue pointers where they were and freed every buffer.  (The sequence the
++	 * vendor driver restarts this MAC with: reset, registers, then buffers.) */
++	hix5hd2_mac_core_reset(priv);
++	hix5hd2_hw_init(priv);
++	hix5hd2_hw_set_mac_addr(dev);
++	/* not the link's: hix5hd2_adjust_link configures the port when the link is up */
++	priv->speed = 0;
++
+ 	phy = of_phy_connect(dev, priv->phy_node,
+ 			     &hix5hd2_adjust_link, 0, priv->phy_mode);
+ 	if (!phy) {
+@@ -864,8 +968,21 @@
+ 		return -ENODEV;
+ 	}
+ 
++	/* A PHY in reset, or without its clock, answers 0 on MDIO and is registered with
++	 * that ID; opened, the interface would pass noise and nothing else. */
++	if (!phy->is_c45 && !phy->phy_id) {
++		phy_disconnect(phy);
++		clk_disable_unprepare(priv->mac_ifc_clk);
++		clk_disable_unprepare(priv->mac_core_clk);
++		netdev_err(dev, "PHY %d answers ID 0 on MDIO: interface not opened\n",
++			    phy->mdio.addr);
++		return -ENODEV;
++	}
++
+ 	phy_start(phy);
+-	hix5hd2_hw_init(priv);
++	/* the first frame comes into the buffer the hardware takes first: its read pointer of
++	 * the free queue, read before the refill (the hardware takes as soon as it is told) */
++	priv->rx_next = readl_relaxed(priv->base + RX_FQ_RD_ADDR) >> priv->desc_shift;
+ 	hix5hd2_rx_refill(priv);
+ 
+ 	netdev_reset_queue(dev);
+@@ -884,6 +1001,7 @@
+ 
+ 	hix5hd2_port_disable(priv);
+ 	hix5hd2_irq_disable(priv);
++	timer_delete_sync(&priv->refill_timer);
+ 	napi_disable(&priv->napi);
+ 	netif_stop_queue(dev);
+ 	hix5hd2_free_dma_desc_rings(priv);
+@@ -1071,7 +1189,11 @@
+ 	if (!priv->mac_core_rst)
+ 		return;
+ 
++	/* as the vendor driver resets it: out of reset, a reset of its own, out again */
++	reset_control_deassert(priv->mac_core_rst);
++	usleep_range(50, 60);
+ 	reset_control_assert(priv->mac_core_rst);
++	usleep_range(50, 60);
+ 	reset_control_deassert(priv->mac_core_rst);
+ }
+ 
+@@ -1244,6 +1366,7 @@
+ 	}
+ 
+ 	INIT_WORK(&priv->tx_timeout_task, hix5hd2_tx_timeout_task);
++	timer_setup(&priv->refill_timer, hix5hd2_refill_expired, 0);
+ 	ndev->watchdog_timeo = 6 * HZ;
+ 	ndev->priv_flags |= IFF_UNICAST_FLT;
+ 	ndev->netdev_ops = &hix5hd2_netdev_ops;
+@@ -1307,6 +1430,7 @@
+ 
+ 	unregister_netdev(ndev);
+ 	cancel_work_sync(&priv->tx_timeout_task);
++	timer_delete_sync(&priv->refill_timer);
+ 	mdiobus_unregister(priv->bus);
+ 	mdiobus_free(priv->bus);
+ 

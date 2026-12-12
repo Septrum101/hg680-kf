@@ -1,0 +1,24 @@
+#!/bin/sh
+# GET: the U-Boot environment.  env?repair=1 writes back the boot command of the installed system
+# (fephy_init, kfboot_cmd and bootcmd as tools/mainline/kf-install.sh sets them) and shows it.
+. /usr/lib/kf-rescue/common.sh
+cgi
+
+if [ "$(qv repair)" = 1 ]; then
+    new="$FEPHY_INIT;$KFBOOT_CMD"
+    old=$(fw_printenv bootcmd 2>/dev/null | cut -d= -f2-)
+    case $old in
+        "$new") ;;
+        bootcmd=*) fw_setenv stock_bootcmd "$old" ;;
+    esac
+    fw_setenv fephy_init "$FEPHY_INIT" || j_err "fw_setenv fephy_init failed"
+    fw_setenv kfboot_cmd "$KFBOOT_CMD" || j_err "fw_setenv kfboot_cmd failed"
+    fw_setenv bootcmd "$new" || j_err "fw_setenv bootcmd failed"
+    [ -b "$BOOTARGS" ] && blockdev --flushbufs "$BOOTARGS" 2>/dev/null
+    msg="written; read back from the eMMC:"
+else
+    msg="the environment as it is:"
+fi
+out=$( { echo "$msg"; fw_printenv; } 2>&1 )
+c_text
+echo "$out"

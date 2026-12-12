@@ -1,0 +1,10 @@
+#!/bin/sh
+# POST (or GET) with cmd=...: one shell command in the rescue system, its output as JSON.
+. /usr/lib/kf-rescue/common.sh
+cgi
+
+cmd=$(cat)
+[ -n "$cmd" ] || cmd=$(qv cmd)
+[ -n "$cmd" ] || j_err "no command"
+out=$( { timeout 60 sh -c "$cmd"; echo "[exit $?]"; } 2>&1 | head -c 200000 )
+j_ok "\"output\":$(printf '%s' "$out" | json_of)"

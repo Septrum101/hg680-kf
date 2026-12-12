@@ -1,0 +1,24 @@
+#!/bin/sh
+# GET: mount or unmount the installed root filesystem at /mnt/root.
+#   mount?what=root-mount[&ro=1] | root-umount
+. /usr/lib/kf-rescue/common.sh
+cgi
+
+what=$(qv what)
+[ -b "$ROOT" ] || j_err "$ROOT is missing"
+is_mounted() { awk -v d="$ROOT" '$1 == d { found = 1 } END { exit !found }' /proc/mounts; }
+case $what in
+    root-mount)
+        if is_mounted; then msg="already mounted: $(awk -v d="$ROOT" '$1 == d { print $4 }' /proc/mounts)"; else
+            mkdir -p /mnt/root
+            opts=rw
+            [ "$(qv ro)" = 1 ] && opts=ro
+            mount -t ext4 -o "$opts" "$ROOT" /mnt/root || j_err "mounting $ROOT failed (not an ext4 filesystem?)"
+            msg="mounted read-$opts at /mnt/root"
+        fi ;;
+    root-umount)
+        umount /mnt/root 2>/dev/null || j_err "cannot unmount /mnt/root (something is using it?)"
+        msg="unmounted" ;;
+    *) j_err "unknown" ;;
+esac
+j_ok "\"message\":$(printf '%s' "$msg" | json_of)"

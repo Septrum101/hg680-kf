@@ -1,0 +1,49 @@
+#!/bin/sh
+# PID 1 of the HG680-KF Debian test initramfs.  Gets a lease on eth0, downloads the squashfs
+# named in kf_root_http= (CONFIG_CMDLINE) into RAM, mounts it read-only under an overlay whose
+# writable layer is RAM as well, and starts systemd from it.  Nothing is written to any disk:
+# the eMMC stays read-only and whatever Debian changes is gone at the next boot.
+export PATH=/bin
+dmesg -n 4
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mknod -m 600 /dev/console c 5 1 2>/dev/null
+mkdir -p /dev/pts /dev/shm /tmp /run /mnt
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+
+url=$(sed -n 's/.*kf_root_http=\([^ ]*\).*/\1/p' /proc/cmdline)
+ip link set lo up
+ip link set eth0 up 2>/dev/null
+udhcpc -i eth0 -n -q -t 6 -T 2 -s /etc/udhcpc.script >/tmp/udhcpc.log 2>&1 \
+    || echo "udhcpc: no lease on eth0"
+
+rescue() {
+    echo "kf: $1; dropping to a shell"
+    while :; do
+        setsid cttyhack sh -i </dev/console >/dev/console 2>&1
+        sleep 1
+    done
+}
+
+# One tmpfs holds the squashfs image and the writable layer.  The image's pages are the loop
+# device's cache, so they are not counted twice.
+mount -t tmpfs -o size=1400M tmpfs /mnt || rescue "cannot mount the tmpfs"
+mkdir -p /mnt/img /mnt/ro /mnt/up /mnt/work /mnt/newroot
+echo "kf: downloading $url"
+[ -n "$url" ] || rescue "no kf_root_http= on the command line"
+wget -q -O /mnt/img/rootfs.squashfs "$url" || rescue "download of $url failed"
+mount -o loop,ro /mnt/img/rootfs.squashfs /mnt/ro || rescue "cannot mount the squashfs"
+mount -t overlay -o lowerdir=/mnt/ro,upperdir=/mnt/up,workdir=/mnt/work overlay /mnt/newroot \
+    || rescue "cannot mount the overlay"
+mount -o move /dev /mnt/newroot/dev
+mount -o move /proc /mnt/newroot/proc
+mount -o move /sys /mnt/newroot/sys
+mount -o move /run /mnt/newroot/run
+mkdir -p /mnt/newroot/run/kf-ram            # keep the image and the writable layer visible
+mount -o move /mnt /mnt/newroot/run/kf-ram
+echo "kf: starting systemd"
+exec switch_root /mnt/newroot /sbin/init
+rescue "switch_root failed"

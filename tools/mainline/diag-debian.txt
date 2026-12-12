@@ -1,0 +1,60 @@
+# Shell commands run by `ramboot.py --login` inside a Debian 13 system on the box (the RAM system
+# with the read-only eMMC, or the installed one on the eMMC), logged in as root on the serial
+# console, one per line.  In the installed system they do write to the eMMC (journal, apt lists).
+# Lines are kept short: bash's line editor redraws long ones.
+
+# --- terminal: a wide tty keeps readline from redrawing long command lines
+stty cols 250 rows 50
+
+# --- identity, kernel, init system
+cat /etc/os-release | sed -n 1,3p
+uname -a
+cat /proc/cmdline
+cat /proc/uptime
+systemctl is-system-running --wait
+systemctl --failed --no-legend
+systemctl list-units --type=service --state=running --no-legend | cut -c1-110
+journalctl -b -p err --no-pager -q | cut -c1-200
+
+# --- resources
+free -m
+df -h / /run
+nproc
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq
+cat /sys/class/thermal/thermal_zone0/temp
+
+# --- network and time
+ip -br addr
+ip route | sed -n 1,3p
+# @SERVER_IP@ is this computer: the tool that runs this file fills its address in (2026-12-10)
+ping -c 3 -W 2 @SERVER_IP@
+resolvectl status | sed -n 1,12p
+timedatectl | sed -n 1,6p
+
+# --- storage (read-only eMMC)
+lsblk -o NAME,SIZE,RO,TYPE,MOUNTPOINT
+cat /sys/block/mmcblk0/ro
+# 4096 = the kernel has the fix for the eMMC's ADMA, one descriptor per page (tools/mainline/
+# build.sh); 65536 = one that can put wrong data on the eMMC when a descriptor crosses a 128 MiB
+# address boundary
+cat /sys/block/mmcblk0/queue/max_segment_size
+
+# --- graphics and Bluetooth
+ls /dev/dri
+cat /sys/class/graphics/fb0/virtual_size
+EGL_PLATFORM=surfaceless eglinfo 2>&1 | sed -n 1,14p
+dmesg | grep -i -E 'lima|error|fail' | cut -c1-160
+# bluetoothctl never returns while bluetoothd is not running (2026-12-05: it took the whole
+# diag with it), so it gets a timeout
+timeout 5 bluetoothctl list
+
+# --- kernel building blocks a distro relies on
+cat /proc/self/cgroup
+stat -fc %T /sys/fs/cgroup
+unshare --net true && echo netns-ok
+unshare --pid --fork true && echo pidns-ok
+mount -t tmpfs none /mnt && echo tmpfs-ok && umount /mnt
+
+# --- package manager (needs the clock to have been set by timesyncd)
+apt-get update 2>&1 | tail -4

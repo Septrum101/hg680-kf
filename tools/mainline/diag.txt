@@ -1,0 +1,63 @@
+# Shell commands run by tools/mainline/ramboot.py and ramshell.py (research folder) inside the RAM system, one per
+# line. Everything here is read-only towards the hardware (the KD MMC driver also forces the eMMC
+# read-only). Lines starting with # are skipped. BusyBox's head has -n, but the output of every
+# command is cut to 30-40 lines by the caller anyway.
+
+# --- CPU, memory, timers
+uname -a
+cat /sys/devices/system/cpu/online
+grep -c ^processor /proc/cpuinfo
+grep -E 'Mem(Total|Free)' /proc/meminfo
+cat /proc/cmdline
+cat /sys/devices/system/clocksource/clocksource0/current_clocksource
+cat /proc/interrupts
+cat /proc/uptime
+
+# --- kernel log problems
+dmesg | grep -i -E 'error|fail|warn|bug|oops|unable|timed out|timeout' | grep -v -i -E 'clk_ignore|unused'
+
+# --- eMMC (read-only): card, partitions, read-back of the stock boot partition, U-Boot env
+ls -l /dev/mmcblk0p1 /dev/mmcblk0p15 /dev/mmcblk0p18
+cat /sys/block/mmcblk0/ro /sys/block/mmcblk0/size /sys/block/mmcblk0/device/name /sys/block/mmcblk0/device/life_time
+dmesg | grep -i -E 'mmc|sdhci'
+ls /dev/mmcblk0p* | wc -l
+sha256sum /dev/mmcblk0p15
+dd if=/dev/mmcblk0p2 bs=1 skip=4 count=2100 2>/dev/null | tr '\0' '\n' | grep -E '^(bootcmd|bootdelay|bootargs_2G)='
+
+# --- network
+ls /sys/class/net
+dmesg | grep -i -E 'gmac|hix5|fephy|libphy|phy'
+ip link
+cat /tmp/udhcpc.log
+ip addr show eth0
+ip route
+# @SERVER_IP@ is this computer: the tool that runs this file fills its address in (2026-12-10)
+ping -c 3 -W 2 @SERVER_IP@
+
+# --- GPU and framebuffer
+ls -l /dev/dri /dev/fb0
+cat /sys/class/graphics/fb0/virtual_size /sys/class/graphics/fb0/stride
+dmesg | grep -i -E 'lima|drm|simple|framebuffer|devfreq|opp'
+ls /sys/class/devfreq
+cat /sys/class/devfreq/*/cur_freq
+lima-test
+
+# --- thermal and regulators
+cat /sys/class/thermal/thermal_zone0/type /sys/class/thermal/thermal_zone0/temp
+for r in /sys/class/regulator/*; do echo "$(cat $r/name) $(cat $r/microvolts 2>/dev/null)"; done
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies
+cat /sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state
+
+# --- Bluetooth
+dmesg | grep -i -E 'bluetooth|hci|btrtl|rtl8761|serdev'
+ls /sys/class/bluetooth
+bt-test
+
+# --- USB
+cat /sys/kernel/debug/usb/devices
+ls /sys/bus/usb/devices
+
+# --- memory test (all free RAM), then colour bars on HDMI
+memtest-2g
+fb-test

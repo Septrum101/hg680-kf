@@ -1,0 +1,23 @@
+#!/bin/sh
+# GET: a partition as a file, to keep a copy on the computer: dump?part=NAME[&size=N]
+# NAME: kfboot (without size: the uImage it holds), root, recovery, or any other partition of the
+# eMMC by its name in the kernel's partition table (fastboot, bootargs, ...: part_dev in
+# common.sh, 2026-12-09).  The others: the whole partition.
+. /usr/lib/kf-rescue/common.sh
+cgi
+
+part=$(qv part)
+size=$(qv size)
+dev=$(part_dev "$part") || j_err "unknown partition"
+[ -e "$dev" ] || j_err "$dev is missing"
+cap=$(dev_size "$dev")
+if [ -n "$size" ]; then
+    is_num "$size" && le "$size" "$cap" || j_err "bad size"
+elif [ "$part" = kfboot ] && uimage_ok "$dev"; then
+    size=$((usize + 64))
+else
+    size=$cap
+fi
+printf 'Content-Type: application/octet-stream\r\nContent-Length: %s\r\nContent-Disposition: attachment; filename="hg680kf-%s.bin"\r\n\r\n' \
+    "$size" "$part"
+exec head -c "$size" "$dev"

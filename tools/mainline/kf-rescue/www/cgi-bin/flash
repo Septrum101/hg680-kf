@@ -1,0 +1,34 @@
+#!/bin/sh
+# GET: start the flash job (usr/lib/kf-rescue/flash) and answer at once; the page reads
+# cgi-bin/job for its progress.
+#   flash?target=kfboot|root&source=stage:NAME|url:URL|gzip-url:URL[&sha256=HEX][&label=TEXT]
+. /usr/lib/kf-rescue/common.sh
+cgi
+
+target=$(qv target)
+source=$(qv source)
+sha=$(qv sha256)
+label=$(qv label)
+[ -n "$label" ] || label=$source
+job_running && j_err "a job is running"
+target_of "$target" >/dev/null || j_err "unknown target '$target'"
+case $source in
+    stage:*)
+        name=${source#stage:}
+        case $name in ""|*[!A-Za-z0-9._-]*) j_err "bad name" ;; esac
+        file=$STAGE/$name
+        [ -f "$file" ] || j_err "nothing is staged under that name"
+        mkdir -p "$JOB"
+        mv "$file" "$JOB/image.bin" || j_err "cannot take the staged file"
+        source=$JOB/image.bin ;;
+    url:*|gzip-url:*) ;;
+    *) j_err "unknown source" ;;
+esac
+[ -z "$sha" ] || is_sha "$sha" || j_err "the sha256 is not 64 hexadecimal digits"
+mkdir -p "$JOB"
+rm -f "$JOB/exit"
+printf '%s\n' "$target" >"$JOB/target"
+printf '%s\n' "$label" >"$JOB/name"
+( /usr/lib/kf-rescue/flash "$target" "$source" "$sha" >"$JOB/log" 2>&1; echo $? >"$JOB/exit" ) </dev/null >/dev/null 2>&1 &
+echo $! >"$JOB/pid"
+j_ok '"started":true'

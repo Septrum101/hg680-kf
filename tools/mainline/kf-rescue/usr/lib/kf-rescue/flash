@@ -1,0 +1,104 @@
+#!/bin/sh
+# The flash job of the HG680-KF rescue system: an image onto a partition of the eMMC, read back.
+#
+#   flash TARGET SOURCE [SHA256]
+#     TARGET  kfboot: a legacy uImage, as U-Boot boots it from the kfboot partition
+#             root:   an ext4 image from the first sector of the root partition (a smaller image
+#                     leaves what lies beyond it as it is)
+#     SOURCE  a file | url:URL | gzip-url:URL (the box downloads it with wget; gzip is unpacked
+#             on the way, nothing large is held in RAM)
+#     SHA256  what the image must hash to (with a URL it is required)
+#
+# Nothing is written before the image passed the checks of its target -- with a URL a first pass
+# only downloads and hashes the stream.  What was written is read back from the device, with the
+# caches dropped, and must hash the same.  The caller makes sure one job runs at a time ($JOB,
+# common.sh).  Everything printed goes to the job's log, which the page shows.
+
+set -eu
+
+. /usr/lib/kf-rescue/common.sh
+
+fail() { echo "!! $*"; exit 1; }
+
+target_name=${1:-}
+source=${2:-}
+want=${3:-}
+dev=$(target_of "$target_name") || fail "unknown target '$target_name'"
+[ "$(disk_ro)" = 0 ] || fail "the eMMC is read-only in this kernel (no kf_emmc_rw)"
+[ -e "$dev" ] || fail "$dev is missing"
+[ -z "$want" ] || is_sha "$want" || fail "the sha256 is not 64 hexadecimal digits"
+kind=file
+url=
+case $source in
+    url:*)      kind=url;   url=${source#url:} ;;
+    gzip-url:*) kind=gzip;  url=${source#gzip-url:} ;;
+    /*)         file=$source ;;
+    *) fail "the source is neither a file nor url:... / gzip-url:..." ;;
+esac
+case $url in
+    "") ;;
+    http://*) ;;
+    *) fail "only http:// URLs" ;;
+esac
+[ "$kind" = file ] || [ -n "$want" ] || fail "a download needs the sha256 of the image"
+[ "$kind" != file ] || [ -f "$file" ] || fail "$file is missing"
+cap=$(dev_size "$dev")
+echo "target $target_name = $dev ($cap bytes)"
+echo "source $source${want:+; sha256 $want}"
+
+if [ "$kind" = file ]; then
+    image_ok "$target_name" "$file" || fail "$(basename "$file") is not a $target_name image: $why"
+    size=$(stat -c %s "$file")
+    le "$size" "$cap" || fail "the image ($size bytes) is larger than $dev ($cap bytes): nothing was written"
+    got=$(sha256sum "$file" | cut -d' ' -f1)
+    [ -z "$want" ] || [ "$got" = "$want" ] \
+        || fail "the file hashes to $got, not to the expected $want: nothing was written"
+    echo "writing $size bytes"
+    dd if="$file" of="$dev" bs=4M conv=fsync || fail "writing $dev failed (dd's message above): do not reboot, flash again"
+    back=$(readback "$dev" "$size")
+    [ "$back" = "$got" ] || fail "$dev does not read back as the image ($back, not $got): do not reboot, flash again"
+    echo "read back from $dev: identical"
+    echo "done: $target_name holds the image, $size bytes, sha256 $got"
+    exit 0
+fi
+
+fetch() {
+    if [ "$kind" = gzip ]; then wget -q -O - "$url" | gunzip; else wget -q -O - "$url"; fi
+}
+gate() {          # the stream, once its first 4 KiB passed the checks of the target
+    head -c 4096 > "$W/first.bin"
+    if image_ok "$target_name" "$W/first.bin"; then
+        cat "$W/first.bin"
+        cat
+    else
+        echo "!! what came is not a $target_name image ($why): nothing is written" >&2
+        : > "$W/first.bad"
+    fi
+}
+
+echo "pass 1: downloading and hashing; nothing is written"
+got=$(fetch | sha256sum | cut -d' ' -f1) || fail "the download failed"
+[ "$got" = "$want" ] || fail "the download hashes to $got, not to the expected $want: nothing was written"
+echo "the download hashes to the expected value"
+echo "pass 2: downloading again and writing $dev as the data arrives"
+rm -f "$W/p1" "$W/p2" "$W/first.bad" "$W/stream.sha" "$W/stream.count"
+mknod "$W/p1" p
+mknod "$W/p2" p
+sha256sum < "$W/p1" > "$W/stream.sha" &
+( wc -c < "$W/p2" > "$W/stream.count" ) &
+fetch | gate | tee "$W/p1" | tee "$W/p2" | dd of="$dev" bs=4M conv=fsync \
+    || fail "writing $dev failed (dd's message above): do not reboot, flash again"
+wait                                      # the two readers end once tee closed the pipes
+rm -f "$W/p1" "$W/p2"
+if [ -e "$W/first.bad" ]; then
+    fail "nothing was written"
+fi
+got=$(cut -d' ' -f1 "$W/stream.sha")
+size=$(cat "$W/stream.count")
+[ -n "$size" ] && [ "$size" != 0 ] || fail "nothing arrived in the second pass"
+[ "$got" = "$want" ] || fail "the second download hashes to $got, not to $want: $dev holds it now, flash again"
+echo "written: $size bytes"
+back=$(readback "$dev" "$size")
+[ "$back" = "$want" ] || fail "$dev does not read back as the image ($back, not $want): flash again"
+echo "read back from $dev: identical"
+echo "done: $target_name holds the image, $size bytes, sha256 $want"

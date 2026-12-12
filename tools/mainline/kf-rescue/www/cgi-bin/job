@@ -1,0 +1,16 @@
+#!/bin/sh
+# GET: the state and log of the flash job, as JSON for the page.
+. /usr/lib/kf-rescue/common.sh
+cgi
+
+if job_running; then
+    running=true
+    code=null
+else
+    running=false
+    if [ -d "$JOB" ]; then code=$(cat "$JOB/exit" 2>/dev/null || echo null); else code=null; fi
+fi
+j_ok "\"running\":$running,\"exit\":$code,\
+\"name\":$(printf '%s' "$(cat "$JOB/name" 2>/dev/null)" | json_of),\
+\"target\":$(printf '%s' "$(cat "$JOB/target" 2>/dev/null)" | json_of),\
+\"log\":$(tail -c 20000 "$JOB/log" 2>/dev/null | json_of)"

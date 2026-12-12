@@ -1,0 +1,38 @@
+#!/bin/sh
+# GET: start the install job (usr/lib/kf-rescue/install) and answer at once; the page reads
+# cgi-bin/job for its progress.  A fresh Debian 13 on the eMMC, the way the installer system does
+# it (tools/mainline/kf-install.sh) -- the root partition is made anew, whatever it holds is gone.
+#   install?source=stage                    the five files of a release, uploaded before (upload?target=install)
+#   install?source=url:BASE[&sha256=HEX]    the box downloads them from BASE (an HTTP root); the sha256 is
+#                                           the one of SHA256SUMS-install itself, when the page knows it
+# Nothing is written by the job before the files are in RAM and each hashes as SHA256SUMS-install says.
+. /usr/lib/kf-rescue/common.sh
+cgi
+
+source=$(qv source)
+sha=$(qv sha256)
+[ -n "$source" ] || j_err "no source: stage, or url:http://host:port"
+job_running && j_err "a job is running"
+[ -z "$sha" ] || is_sha "$sha" || j_err "the sha256 is not 64 hexadecimal digits"
+case $source in
+    stage)
+        for name in $INSTALL_NAMES; do
+            [ -f "$IFILES/$name" ] || j_err "$name was not uploaded"
+        done ;;
+    url:http://*) ;;
+    url:*) j_err "only http:// addresses (this system's wget has no https)" ;;
+    *) j_err "unknown source: stage, or url:http://host:port" ;;
+esac
+[ "$(disk_ro)" = 0 ] || j_err "the eMMC is read-only in this kernel"
+[ -e "$ROOT" ] || j_err "$ROOT is missing"
+[ -r /proc/mounts ] || j_err "cannot tell whether the root filesystem is mounted (no /proc/mounts): nothing was started"
+# (non-zero when it is mounted, in any awk: this BusyBox's leaves status 0 for `exit m` with m unset)
+awk -v d="$ROOT" '$1 == d { found = 1 } END { exit found ? 1 : 0 }' /proc/mounts \
+    || j_err "the root filesystem is mounted: unmount it first"
+mkdir -p "$JOB"
+rm -f "$JOB/exit"
+printf '%s\n' "install Debian ($source)" >"$JOB/name"
+printf '%s\n' "install" >"$JOB/target"       # what cgi-bin/job tells the page (the page of the install)
+( /usr/lib/kf-rescue/install "$source" "$sha" >"$JOB/log" 2>&1; echo $? >"$JOB/exit" ) </dev/null >/dev/null 2>&1 &
+echo $! >"$JOB/pid"
+j_ok '"started":true'

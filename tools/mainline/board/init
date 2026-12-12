@@ -1,0 +1,37 @@
+#!/bin/sh
+# PID 1 of the HG680-KF RAM test initramfs: mounts the pseudo file systems, tries
+# to get a lease on eth0, starts telnetd for a shell over the LAN, then keeps a
+# shell on the serial console.
+export PATH=/bin
+export PS1='kf-ram:# '
+# Kernel messages through the serial console land in the middle of whatever the
+# shell prints (they split the banner of the first boot); keep errors and worse only.
+dmesg -n 4
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mknod -m 600 /dev/console c 5 1 2>/dev/null
+mkdir -p /dev/pts /dev/shm /tmp /run
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
+hostname -F /etc/hostname
+
+ip link set lo up
+ip link set eth0 up 2>/dev/null
+(udhcpc -i eth0 -n -q -t 6 -T 2 -s /etc/udhcpc.script >/tmp/udhcpc.log 2>&1 \
+    || echo "udhcpc: no lease on eth0") &
+telnetd -p 23 -l /bin/sh 2>/dev/null
+
+echo
+echo "HG680-KF mainline RAM test"
+uname -a
+printf 'model: '; cat /proc/device-tree/model; echo
+printf 'online CPUs: '; cat /sys/devices/system/cpu/online
+grep MemTotal /proc/meminfo
+
+while :; do
+    setsid cttyhack sh -i </dev/console >/dev/console 2>&1
+    sleep 1
+done

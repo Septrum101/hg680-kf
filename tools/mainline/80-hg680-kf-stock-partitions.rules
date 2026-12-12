@@ -1,0 +1,9 @@
+# HG680-KF, installed as /etc/udev/rules.d/80-hg680-kf-stock-partitions.rules
+#
+# The desktop (udisks2, gvfs, Thunar) offers every partition of the eMMC that carries a file
+# system as a volume: one click on the icon mounts it read-write.  mmcblk0p1-p17 are the stock
+# firmware's partitions (fastboot, bootargs, recovery, deviceinfo, securestore, atf, baseparam,
+# pqparam, dtbo, logo, logobak, dfx, recoverybak, boot, misc) and p18 holds the kernel: none of
+# them is for the desktop.  With UDISKS_IGNORE they get no icon and cannot be mounted or
+# formatted from it; the root file system (p19) is not matched.
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{DEVNAME}=="/dev/mmcblk0p[1-9]|/dev/mmcblk0p1[0-8]", ENV{UDISKS_IGNORE}="1"

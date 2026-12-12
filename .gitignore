@@ -1,0 +1,38 @@
+# HG680-KF：仓库只发布自己写的部分——README.md、LICENSE、docs/、tools/，以及 img/ 里的清单（README.md、SHA256SUMS）。
+# 推送前跑一次：python3 tools/publish_check.py（退出码 0 = 要发布的文件里没有私密值）
+
+# 现成的镜像放在 GitHub Releases 上，不进仓库（图形版的包 606 MB，超过 GitHub 单个文件 100 MiB 的上限）。
+# 下载下来的包、解开的刷机包目录都不要提交：img/ 里只有清单和校验值
+img/*
+!img/README.md
+!img/SHA256SUMS
+
+# 研究资料：对原厂固件和 IPTV 的逆向研究（文档、工具、这台盒子的标识和 IPTV 账号），
+# 整个目录不发布（用户的决定，2026-12-10 晚）
+研究资料/
+
+# 救援网页的四个设计样稿不发布（用户的决定，2026-12-10）。这个目录 2026-12-10 晚已不在工作区里；
+# 重新生成（work/mainline/evidence/rescue/web-proposals/ 下 node src/build.mjs）之后，这条规则让它不进仓库
+原型/
+
+# 私有数据，一律不发布（约 10.7 GB）。eMMC 备份（原厂固件，加上这台盒子的标识）、串口日志
+# （里面有输过的密码）、构建产物、下载的源码包、第三方源码的克隆、ROOT_PASSWORD.txt。
+# tools/ 里的脚本写死了 work/ 下的路径，所以它留在原处，不做例外。
+work/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 从 work/ 或 研究资料/ 复制出来也不提交的文件
+ROOT_PASSWORD.txt
+iptv-credentials.txt
+box.json
+session.json
+.env
+.env.*
+
+# macOS / 编辑器
+.DS_Store
+*~
+*.swp

@@ -1,0 +1,13 @@
+[Unit]
+Description=HG680-KF: /lib/modules of the running kernel -- the list of the modules built into it
+# zram-tools starts its setup with `modprobe zram`: that needs the list under the release name of
+# the running kernel (kf-modules makes it when the image's own directory is for another release).
+Before=zramswap.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kf-modules
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

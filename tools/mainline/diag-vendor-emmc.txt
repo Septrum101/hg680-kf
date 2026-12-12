@@ -1,0 +1,25 @@
+# What the stock kernel's eMMC driver does: commands run by tools/mainline/vendorboot.py in the
+# BusyBox system on the stock FiberHome kernel (Linux 4.9.118).  Reads only.
+cat /proc/cmdline
+dmesg | grep -iE "mmc|emmc|sdhci|nebula|himci" | head -24
+cat /sys/kernel/debug/mmc0/ios | tr "\n" ";"; echo
+cat /sys/block/mmcblk0/queue/max_sectors_kb /sys/block/mmcblk0/queue/max_hw_sectors_kb /sys/block/mmcblk0/queue/max_segments /sys/block/mmcblk0/queue/read_ahead_kb | tr "\n" " "; echo
+blockdev --getro /dev/mmcblk0; blockdev --getss /dev/mmcblk0
+echo "--- 1 MiB through the page cache, caches dropped first"
+sync; echo 3 > /proc/sys/vm/drop_caches; time dd if=/dev/mmcblk0 of=/dev/null bs=1M count=256 skip=4096
+echo "--- 1 MiB, O_DIRECT"
+time dd if=/dev/mmcblk0 of=/dev/null bs=1M count=256 skip=4096 iflag=direct
+echo "--- 64 KiB, O_DIRECT"
+time dd if=/dev/mmcblk0 of=/dev/null bs=64k count=4096 skip=65536 iflag=direct
+echo "--- 4 KiB x 4000, O_DIRECT"
+time dd if=/dev/mmcblk0 of=/dev/null bs=4k count=4000 skip=1048576 iflag=direct
+echo "--- 16 KiB x 16000, O_DIRECT"
+time dd if=/dev/mmcblk0 of=/dev/null bs=16k count=16000 skip=262144 iflag=direct
+cat /proc/interrupts | grep -i mmc
+cat /sys/block/mmcblk0/stat
+echo "--- controller registers (SDHCI 0x00-0xFC)"
+for r in 0 4 8 c 10 14 18 1c 20 24 28 2c 30 34 38 3c 40 44 48 4c 50 54 58 5c e0 e4 e8 ec f0 fc; do printf "%s=%s " $r "$(devmem 0xf98300$r 2>&1)"; done; echo
+echo "--- vendor registers 0x500-0x5FC"
+for r in 500 504 508 50c 510 514 518 51c 520 524 528 52c 530 534 538 53c 540 544 548 54c 5f8 5fc; do printf "%s=%s " $r "$(devmem 0xf9830$r 2>&1)"; done; echo
+echo "--- CRG 0x280-0x2BC"
+for r in 280 284 288 28c 290 294 298 29c 2a0 2a4 2a8 2ac 2b0 2b4 2b8 2bc; do printf "%s=%s " $r "$(devmem 0xf8a20$r 2>&1)"; done; echo

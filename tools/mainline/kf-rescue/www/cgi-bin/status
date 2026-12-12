@@ -1,0 +1,56 @@
+#!/bin/sh
+# GET: what the rescue system sees, as JSON for its page (www/index.html).
+. /usr/lib/kf-rescue/common.sh
+cgi
+
+ip=$(ip -4 -o addr show dev eth0 2>/dev/null | awk '{ print $4 }')
+[ -n "$ip" ] || ip="none"
+mdio=$(mdio_devices)                   # what the MDIO buses hold: the PHY, once it is awake
+mdio=${mdio# }
+if uimage_ok "$KFBOOT"; then
+    ksize=$((usize + 64))
+    kfboot="{\"valid\":true,\"size\":$ksize,\"name\":$(printf '%s' "$uname_img" | json_of),\"sha256\":\"$(readback "$KFBOOT" "$ksize")\"}"
+else
+    kfboot="{\"valid\":false,\"why\":$(printf '%s' "$why" | json_of)}"
+fi
+mounted=$(awk -v d="$ROOT" '$1 == d { print $4 }' /proc/mounts)
+[ -n "$mounted" ] && root="{\"mounted\":true,\"mode\":$(printf '%s' "$mounted" | json_of)}" || root='{"mounted":false}'
+recovery=""
+[ -e "$RECOVERY" ] && recovery=$(dd if="$RECOVERY" bs=1 skip=2048 count=160 2>/dev/null | tr -d '\000\r')
+bootcmd=$(fw_printenv bootcmd 2>/dev/null | cut -d= -f2-)
+# a fresh install from this page (usr/lib/kf-rescue/install): can this system, and what is staged for it
+staged=""
+for f in $INSTALL_NAMES; do
+    [ -f "$IFILES/$f" ] && staged="$staged\"$f\":$(stat -c %s "$IFILES/$f"),"
+done
+if [ -x /usr/lib/kf-rescue/install ] && grep -q squashfs /proc/filesystems && grep -q overlay /proc/filesystems; then
+    can_install=true
+else
+    can_install=false
+fi
+if job_running; then
+    job="{\"running\":true,\"name\":$(printf '%s' "$(cat "$JOB/name" 2>/dev/null)" | json_of)}"
+elif [ -d "$JOB" ]; then
+    job="{\"running\":false,\"name\":$(printf '%s' "$(cat "$JOB/name" 2>/dev/null)" | json_of),\"exit\":$(cat "$JOB/exit" 2>/dev/null || echo null)}"
+else
+    job='{"running":false}'
+fi
+j_ok "\"version\":$(printf '%s' "$(cat /etc/kf-rescue-version 2>/dev/null)" | json_of),\
+\"kernel\":\"$(uname -r)\",\
+\"uptime\":$(printf '%s' "$(cut -d' ' -f1 /proc/uptime 2>/dev/null)" | json_of),\
+\"ip\":$(printf '%s' "$ip" | json_of),\
+\"hostname\":\"$(hostname)\",\
+\"emmc_ro\":$(disk_ro),\
+\"writable\":\"$(cat /sys/module/sdhci_hi3798mv320/parameters/kf_emmc_rw 2>/dev/null)\",\
+\"parts\":$(part_table | json_of),\
+\"targets\":{\"kfboot\":$(printf '%s' "$KFBOOT" | json_of),\"root\":$(printf '%s' "$ROOT" | json_of),\"recovery\":$(printf '%s' "$RECOVERY" | json_of)},\
+\"kfboot\":$kfboot,\
+\"root\":$root,\
+\"recovery\":$(printf '%s' "$recovery" | json_of),\
+\"bootcmd\":$(printf '%s' "$bootcmd" | json_of),\
+\"install\":{\"can\":$can_install,\"staged\":{${staged%,}}},\
+\"job\":$job,\
+\"fephy\":$(printf '%s' "$(fephy_regs | while read -r kv; do printf '%s=%s\\n' "${kv%%=*}" "$(fephy_read "${kv%%=*}")"; done)" | json_of),\
+\"fephy_ok\":$(fephy_ok && echo true || echo false),\
+\"mdio\":$(printf '%s' "$mdio" | json_of),\
+\"eth0\":$([ -d /sys/class/net/eth0 ] && echo true || echo false)"

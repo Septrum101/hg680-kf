@@ -1,0 +1,105 @@
+#!/bin/sh
+# POST: one slice of a file, as the page of the rescue system sends it (the raw body).
+#   upload?target=kfboot&name=NAME&offset=N   kfboot is staged in RAM (/run): N is where the slice
+#                                             belongs and has to be the size staged so far
+#   upload?target=root&offset=N               root is written directly at byte N (a multiple of 4096);
+#                                             at N = 0 the first 4 KiB have to be an ext4 image
+#   upload?target=install&name=NAME&offset=N  one of the five files of a release for a fresh install
+#                                             (INSTALL_NAMES, common.sh), staged in RAM like kfboot; a slice
+#                                             for offset 0 starts that file over
+# The answer carries the sha256 of what arrived and, for root, of what the partition reads back.
+. /usr/lib/kf-rescue/common.sh
+cgi
+
+target=$(qv target)
+offset=$(qv offset)
+name=$(qv name)
+is_num "$offset" || j_err "no offset"
+is_num "${CONTENT_LENGTH:-}" || j_err "no content length"
+[ "$(disk_ro)" = 0 ] || j_err "the eMMC is read-only in this kernel"
+job_running && j_err "a job is running"
+mkdir -p "$STAGE"
+fifo=$W/slice.$$.fifo
+rm -f "$fifo" "$fifo.sha"          # there is no mkfifo in this BusyBox
+mknod "$fifo" p
+
+case $target in
+    install|kfboot)
+        if [ "$target" = install ]; then
+            case " $INSTALL_NAMES " in
+                *" $name "*) ;;
+                *) j_err "not one of the files of a release" ;;
+            esac
+            mkdir -p "$IFILES"
+            f=$IFILES/$name
+            have=$(stat -c %s "$f" 2>/dev/null || echo 0)
+            [ "$offset" != 0 ] || { : >"$f"; have=0; }   # from the start: whatever was staged under that name is gone
+            le $((offset + CONTENT_LENGTH)) $INSTALL_FILE_MAX \
+                || j_err "more than $((INSTALL_FILE_MAX / 1048576)) MiB for one file"
+            total=0
+            for other in $INSTALL_NAMES; do
+                [ "$other" = "$name" ] || [ ! -f "$IFILES/$other" ] || total=$((total + $(stat -c %s "$IFILES/$other")))
+            done
+            le $((total + offset + CONTENT_LENGTH)) $INSTALL_TOTAL_MAX \
+                || j_err "more than $((INSTALL_TOTAL_MAX / 1048576)) MiB of files in RAM in all"
+            # What is staged lives in RAM until the install, on a box with 2 GiB: a slice that would
+            # not fit beside what the system needs is not taken.  (Where meminfo cannot be read -- a
+            # rehearsal without /proc -- the caps above are all there is.)
+            # (In MiB on both sides: this BusyBox's test compares with 32-bit numbers, and the bytes of
+            # what a box has free do not fit in those -- 2026-12-10, a rehearsal with 7 GiB free.)
+            free=$(mem_available)
+            slice_mib=$(( (CONTENT_LENGTH + INSTALL_RAM_FLOOR) / 1048576 + 1 ))
+            if [ -n "$free" ] && [ "$free" -lt "$slice_mib" ]; then
+                j_err "only $free MiB of RAM is free on the device: this slice is not taken.  Reboot the device (what was uploaded is gone then) and start again"
+            fi
+        else
+            case $name in ""|*[!A-Za-z0-9._-]*) j_err "bad name" ;; esac
+            f=$STAGE/$name
+            have=$(stat -c %s "$f" 2>/dev/null || echo 0)
+        fi
+        [ "$have" = "$offset" ] || j_err "out of order: staged so far $have bytes, this slice is for offset $offset"
+        [ "$target" = install ] || le $((offset + CONTENT_LENGTH)) $KFBOOT_MAX \
+            || j_err "more than the 32 MiB U-Boot reads at boot"
+        # The slice is hashed on the way (tee into that named pipe).  sha256sum is started by this shell
+        # itself and not inside a pipeline: a job started in a pipeline's subshell is a grandchild, and
+        # `wait` here would not wait for it (2026-12-07: the rehearsal read the hash before it was written).
+        sha256sum < "$fifo" > "$fifo.sha" 2>/dev/null &
+        tee "$fifo" >>"$f"
+        wait
+        got=$(cut -d' ' -f1 "$fifo.sha")
+        have=$(stat -c %s "$f" 2>/dev/null || echo 0)
+        rm -f "$fifo" "$fifo.sha"
+        if [ "$have" != $((offset + CONTENT_LENGTH)) ]; then
+            rm -f "$f"
+            j_err "only $((have - offset)) of $CONTENT_LENGTH bytes arrived: the staged file is dropped, start again"
+        fi
+        j_ok "\"size\":$have,\"sha256\":\"$got\"" ;;
+    root) ;;
+    *) j_err "unknown target" ;;
+esac
+
+dev=$(target_of "$target") || j_err "unknown target"
+[ $((offset % 4096)) = 0 ] || j_err "the offset is not a multiple of 4096"
+cap=$(dev_size "$dev")
+le $((offset + CONTENT_LENGTH)) "$cap" || j_err "beyond the end of $dev"
+rm -f "$W/first.bad"
+sha256sum < "$fifo" > "$fifo.sha" 2>/dev/null &
+if [ "$offset" = 0 ]; then
+    # the first 4 KiB decide: nothing reaches the partition unless they are an ext4 image's
+    { head -c 4096 > "$W/first.bin"
+      if ext4_ok "$W/first.bin"; then cat "$W/first.bin"; cat; else : > "$W/first.bad"; fi
+    } | tee "$fifo" | dd of="$dev" bs=4096 seek=0 conv=notrunc 2>"$W/dd.err"
+else
+    tee "$fifo" | dd of="$dev" bs=4096 seek=$((offset / 4096)) conv=notrunc 2>"$W/dd.err"
+fi
+status=$?
+wait
+[ "$status" = 0 ] || j_err "writing $dev failed: $(head -n 1 "$W/dd.err" 2>/dev/null)"
+got=$(cut -d' ' -f1 "$fifo.sha")
+rm -f "$fifo" "$fifo.sha"
+if [ -e "$W/first.bad" ]; then
+    rm -f "$W/first.bad"
+    j_err "not an ext4 image (no filesystem magic in the first 4 KiB): nothing was written"
+fi
+back=$(readback "$dev" "$CONTENT_LENGTH" "$offset")
+j_ok "\"offset\":$offset,\"length\":$CONTENT_LENGTH,\"sha256\":\"$got\",\"readback\":\"$back\""

@@ -1,0 +1,12 @@
+#!/bin/sh
+# GET: sha256 of the first N bytes of a partition, read from the device: verify?target=kfboot|root&size=N
+# (what the page compares its own hash of the uploaded file with).
+. /usr/lib/kf-rescue/common.sh
+cgi
+
+target=$(qv target)
+size=$(qv size)
+dev=$(target_of "$target") || j_err "unknown target"
+is_num "$size" && [ "$size" != 0 ] && le "$size" "$(dev_size "$dev")" || j_err "bad size"
+job_running && j_err "a job is running"
+j_ok "\"target\":\"$target\",\"size\":$size,\"sha256\":\"$(readback "$dev" "$size")\""

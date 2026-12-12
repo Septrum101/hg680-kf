@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+
+/*
+ * HG680-KF for the distribution variants (debian, installer, final, probe): the native display
+ * driver with its HDMI transmitter in place of the firmware framebuffer, HDMI sound, the codecs
+ * and the infrared receiver.  The RAM and rescue systems keep the firmware framebuffer
+ * (build.sh: they are built from the board file without "-distro").
+ *
+ * The nodes are those of the HG680KD overlays of the KD repo (…-vpu-probe.dts, -vdec.dts,
+ * -vdp.dts, -aiao.dts, -usb.dts and hi3798mv320-jpgd.dtsi), accepted on that board with Linux
+ * 7.3.6.  KD and KF share the SoC, and the stock device tree of the KF (work/emmc-files/
+ * dtb-from-dtbo.dts) gives these blocks the same addresses and interrupts:
+ *   IR      0xf8001000   SPI 47        AIAO   SPI 84        HDMI  SPI 88     VDP  SPI 90
+ *   VDH     0xf8c30000   SPI 137 / 104 (SCD) / 149 (SMMU)
+ *   JPGD    0xf8c40000   SPI 97        VENC   0xf8c80000    SPI 101        CEC   SPI 147
+ * The base file of that chain already carries the nodes for the infrared receiver, the JPEG
+ * decoder, the encoder and the display controller with its transmitter, CEC and PHY windows;
+ * three of them are "disabled" there and enabled here.  Which nodes get a driver is decided by
+ * the kernel config alone (kernel-kf-distro.config).
+ *
+ * On this box, 2026-12-06 (evidence in work/mainline/evidence/desktop/): tried by netbooting
+ * experiment kernels first.  The picture needs two changes in the transmitter driver that the
+ * HG680KD did not need (build.sh, the patch of hi3798mv320-hdmi.c): the clock register CRG 0xd8
+ * must be written whole, because this box's U-Boot leaves bit 6 and bit 28 set and the display
+ * then runs at half the clock; and the totals the transmitter latches are a few units off the
+ * mode.  The IOC 28C1Q on the desk lists 1920x1080@60 only.
+ */
+
+#include "hi3798mv320-fiberhome-hg680kf-arm64-all-2g-hdmi-bt-dvfs.dts"
+#include <dt-bindings/clock/hisilicon,hi3798mv320-jpgd.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/* The clock of the video decoder (CRG 0x078) is registered only under this compatible. */
+&crg {
+	compatible = "hisilicon,hi3798mv320-crg-vpu-probe", "hisilicon,hi3798mv320-crg-dvfs",
+		     "hisilicon,hi3798mv320-crg", "syscon";
+};
+
+/*
+ * The display driver reads the EDID over the HDMI DDC lines and sets its modes itself; from its
+ * first modeset on, the layer G0 scans the driver's own buffer, not the one U-Boot left.  The
+ * firmware framebuffer is not offered to simpledrm any more (the area stays reserved).
+ */
+&{/chosen} {
+	/delete-node/ framebuffer@7f6c1000;
+};
+
+&{/soc} {
+	video-decoder@f8c30000 {
+		compatible = "hisilicon,hi3798mv320-vdec";
+		reg = <0x0 0xf8c30000 0x0 0x1000>,
+		      <0x0 0xf8c3a000 0x0 0x1000>,
+		      <0x0 0xf8c39c00 0x0 0x400>,
+		      <0x0 0xf8c3d000 0x0 0x1000>,
+		      <0x0 0xf8000ee0 0x0 0x4>,
+		      <0x0 0xf8a20840 0x0 0x4>;
+		reg-names = "vdh", "vdh-global", "scd", "smmu", "soc-id", "soc-feature";
+		interrupts = <GIC_SPI 137 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 104 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 149 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "pxp", "scd", "smmu";
+		clocks = <&crg 3>;
+		clock-names = "vdec";
+	};
+
+	/* The transmitter's audio registers belong to the display driver; AIAO only feeds TX2. */
+	audio-controller@f8cd0000 {
+		compatible = "hisilicon,hi3798mv320-aiao";
+		reg = <0x0 0xf8cd0000 0x0 0x10000>;
+		reg-names = "aiao";
+		interrupts = <GIC_SPI 84 IRQ_TYPE_LEVEL_HIGH>;
+		hisilicon,crg = <&crg>;
+	};
+};
+
+/* G0 (1920x1080 ARGB) is the primary plane for fbcon, Xorg and Mesa; V0 the video overlay. */
+&vdp {
+	hisilicon,crg = <&crg>;
+	hisilicon,g0-primary;
+	status = "okay";
+};
+
+&jpgd {
+	clocks = <&crg HI3798MV320_CLK_JPGD>, <&crg HI3798MV320_CLK_JPGD_SMMU>;
+	clock-names = "core", "smmu";
+	resets = <&crg 0x07c 4>, <&crg 0x334 4>;
+	reset-names = "core", "smmu";
+	status = "okay";
+};
+
+&venc {
+	clocks = <&crg HI3798MV320_CLK_VENC>;
+	resets = <&crg 0x08c 4>, <&crg 0x32c 4>;
+	reset-names = "core", "smmu";
+	status = "okay";
+};

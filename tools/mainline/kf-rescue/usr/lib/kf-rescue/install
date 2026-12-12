@@ -1,0 +1,229 @@
+#!/bin/sh
+# The install job of the HG680-KF rescue system: a fresh Debian 13 onto the eMMC -- what the
+# installer system does with tools/mainline/kf-install.sh (install.py run --write, over the serial
+# console), done from the web page with neither a console nor TFTP.
+#
+#   install SOURCE [SHA256]
+#     SOURCE  url:BASE   an HTTP root with the published files of a release (what `install.py stage`
+#                        assembles in work/mainline/stage/http): SHA256SUMS-install, uImage-final,
+#                        rootfs.squashfs, rootfs.sha256 and kf-install.sh
+#             stage      the same five, uploaded before through the page (cgi-bin/upload, target=install)
+#     SHA256  with url: optional -- what SHA256SUMS-install itself has to hash to
+#
+# How: the five files are taken into RAM (/run/kf-rescue/install) and each is hashed against
+# SHA256SUMS-install.  Then the squashfs is mounted read-only, a writable layer in RAM is put over
+# it, and kf-install.sh runs in a chroot of that, with the paths it knows from the installer system
+# (/run/kf-ram/ro, /run/kf-ram/img/rootfs.squashfs, /run/kf-install) and its files from an httpd of
+# this system on 127.0.0.1 (so the computer that served them may go away once the download is
+# done).  KF_RESCUE=1 tells it where it is.  Every step, check and message of the install is the
+# installer's: the manifest check of the squashfs before the first write, the write test on dfx,
+# kfboot read back, the copy hashed file by file as read from the eMMC (repaired in up to three
+# rounds), new ssh host keys, the U-Boot environment read back from the eMMC.
+# Nothing of the eMMC is touched before the files passed and the disk passed.
+#
+# A rehearsal sets KF_RESCUE_CONF to a file that names a loop device as DISK: kf-install.sh gets
+# KF_RESCUE_TEST=1 then and writes only that.  Such a file may also name INSTALL_LOWER, a directory
+# that stands in for the mounted squashfs (the kernel of the build container cannot mount one
+# compressed with zstd); the squashfs image is still the one hashed.
+# The caller makes sure one job runs at a time ($JOB, common.sh).  Everything printed goes to the
+# job's log, which the page shows.
+
+set -eu
+
+. /usr/lib/kf-rescue/common.sh
+
+keep=                 # "1" once the source is stage: what was uploaded stays in RAM when this try fails
+fail() { echo "!! $*"; [ -n "$keep" ] || rm -f "$IFILES"/* 2>/dev/null; exit 1; }
+
+source=${1:-}
+want=${2:-}
+I=$IFILES                        # the five files, in RAM (common.sh)
+R=/run/kf-ram                    # the squashfs, the writable layer and the chroot
+S=$R/newroot
+FILES="uImage-final rootfs.squashfs rootfs.sha256 kf-install.sh"
+
+[ -n "$source" ] || fail "no source: stage, or url:http://host:port"
+[ -z "$want" ] || is_sha "$want" || fail "the sha256 is not 64 hexadecimal digits"
+for tool in chroot wget sha256sum httpd awk; do      # this BusyBox's ash has no `command`: the applets are /bin/NAME
+    [ -x /bin/$tool ] || fail "$tool is missing in this system"
+done
+echo "source: $source"
+
+# ---- the five files
+dlpid=
+hpid=
+cleanup() {
+    # /dev is bound with all it has below it (/dev/pts): a plain umount says busy there, so lazy
+    um() { umount "$1" 2>/dev/null || umount -l "$1" 2>/dev/null || true; }
+    um "$S/mnt/kfroot"
+    for m in "$S/run/kf-ram/img/rootfs.squashfs" "$S/run/kf-ram/ro" "$S/run" "$S/sys" "$S/proc" \
+             "$S/dev" "$S" "$R/ro"; do
+        um "$m"
+    done
+    [ -z "$dlpid" ] || kill "$dlpid" 2>/dev/null || true
+    [ -z "$hpid" ] || kill "$hpid" 2>/dev/null || true
+    return 0
+}
+trap 'cleanup' EXIT
+
+mkdir -p "$I"
+check_hash() {      # NAME: as SHA256SUMS-install says -- or this try is over
+    local w got
+    w=$(awk -v n="$1" '$2 == n { print $1 }' "$I/SHA256SUMS-install")
+    [ -n "$w" ] || fail "SHA256SUMS-install has no line for $1: nothing was written"
+    got=$(sha256sum "$I/$1" | cut -d' ' -f1)
+    [ "$got" = "$w" ] || fail "$1 hashes to $got, not to $w (SHA256SUMS-install): nothing was written"
+    echo "  $1  $w"
+}
+if [ "${source#url:}" != "$source" ]; then
+    base=${source#url:}
+    base=${base%/}
+    case $base in http://*) ;; *) fail "only http:// addresses (this system's wget has no https): nothing was written" ;; esac
+    # What has to be free to begin with.  (The five are taken into RAM one after the other; one that
+    # does not fit ends the download with an error of its own: /run is a tmpfs of half the memory.)
+    avail=$(mem_available)
+    [ -n "$avail" ] || fail "this system cannot read how much RAM is free: nothing was written"
+    echo "RAM free: $avail MiB"
+    [ "$avail" -ge $((INSTALL_RAM_FLOOR / 1048576)) ] \
+        || fail "only $avail MiB of RAM is free, and the files of a release go into RAM first: nothing was written"
+    rm -f "$I"/*
+    get() {          # NAME: from $base into $I, three tries
+        local n
+        for n in 1 2 3; do
+            if wget -q -O "$I/$1.part" "$base/$1"; then mv "$I/$1.part" "$I/$1"; return 0; fi
+            [ $n -lt 3 ] || break
+            echo "  $1: try $n failed, trying again"
+            sleep 2
+        done
+        rm -f "$I/$1.part"
+        fail "cannot download $1 from $base: nothing was written"
+    }
+    echo "downloading from $base into RAM"
+    get SHA256SUMS-install
+    if [ -n "$want" ]; then
+        got=$(sha256sum "$I/SHA256SUMS-install" | cut -d' ' -f1)
+        [ "$got" = "$want" ] || fail "SHA256SUMS-install hashes to $got, not to the $want you gave: nothing was written"
+    fi
+    echo "the files against SHA256SUMS-install:"
+    for name in rootfs.sha256 uImage-final kf-install.sh; do
+        get "$name"
+        check_hash "$name"
+    done
+    echo "downloading rootfs.squashfs (the big one)"
+    ( while sleep 5; do echo "  ... $(stat -c %s "$I/rootfs.squashfs.part" 2>/dev/null || echo 0) bytes so far"; done ) &
+    dlpid=$!
+    get rootfs.squashfs
+    kill "$dlpid" 2>/dev/null || true
+    dlpid=
+    check_hash rootfs.squashfs
+else
+    [ "$source" = stage ] || fail "the source is neither stage nor url:http://...: nothing was written"
+    for name in $INSTALL_NAMES; do
+        [ -f "$I/$name" ] || fail "$name was not uploaded: nothing was written"
+    done
+    keep=1             # what was uploaded stays in RAM when this try fails, for another one
+    echo "the five files, as uploaded to this page"
+fi
+[ -s "$I/SHA256SUMS-install" ] || fail "SHA256SUMS-install is empty: nothing was written"
+if [ "$source" = stage ]; then
+    echo "the files against SHA256SUMS-install:"
+    for name in $FILES; do
+        check_hash "$name"
+    done
+fi
+grep -q 'KF_RESCUE' "$I/kf-install.sh" || fail "this kf-install.sh cannot run in the rescue system (it is older than 2026-12-09): nothing was written"
+
+# ---- what is free now that the five are in RAM, against what the install needs beside them
+# (common.sh: install_need).  2026-12-09: a fixed 450 MiB for every image, asked before the download
+# and whatever its size -- too much for the slim image, too little for the desktop one.
+need=$(install_need "$(stat -c %s "$I/rootfs.squashfs")")
+avail=$(mem_available)
+[ -n "$avail" ] || fail "this system cannot read how much RAM is free: nothing was written"
+echo "RAM free: $avail MiB; the install needs about $need MiB"
+[ "$avail" -ge "$need" ] || fail "only $avail MiB of RAM is free and this install needs about $need MiB: nothing was written"
+
+# ---- the kernel, then the disk
+# ("is mounted" has to be a non-zero status for `|| fail`: `exit found ? 1 : 0` says so in any awk --
+# this BusyBox's leaves status 0 for `exit m` with m unset, and `exit !m` is the other way round)
+grep -q squashfs /proc/filesystems || fail "this kernel cannot mount squashfs: it cannot install"
+grep -q overlay /proc/filesystems || fail "this kernel has no overlayfs: it cannot install"
+[ "$(disk_ro)" = 0 ] || fail "the eMMC is read-only in this kernel (no kf_emmc_rw): nothing was written"
+test=
+case $DISK in
+    /dev/mmcblk0) ;;
+    /dev/loop*) test=1 ;;                 # what a rehearsal's configuration names
+    *) fail "this page's DISK is $DISK: an install goes onto /dev/mmcblk0 (a loop device is for a rehearsal): nothing was written" ;;
+esac
+[ -b "$DISK" ] || fail "$DISK is missing"
+for p in p2 p13 p18 p19; do
+    [ -b "$DISK$p" ] || fail "$DISK$p is missing: this kernel did not cut the Debian partition table"
+done
+[ -r /proc/mounts ] || fail "no /proc/mounts: cannot tell what is mounted"
+for p in p13 p18 p19; do
+    awk -v d="$DISK$p" '$1 == d { found = 1 } END { exit found ? 1 : 0 }' /proc/mounts \
+        || fail "$DISK$p is mounted ($(awk -v d="$DISK$p" '$1 == d { print $2, $3 }' /proc/mounts)): unmount it first"
+done
+echo "disk: $DISK${test:+ -- a rehearsal disk; the eMMC is not touched}"
+# The kernel's command line as the installer needs it.  A rehearsal's host has its own, so there
+# this is left out (kf-install.sh leaves it out too when it is told KF_RESCUE_TEST=1).
+if [ -z "$test" ]; then
+    grep -q 'sdhci_hi3798mv320.kf_emmc_rw=1' /proc/cmdline || fail "the kernel was started without sdhci_hi3798mv320.kf_emmc_rw=1"
+    grep -q '64M(kfboot),-(root)' /proc/cmdline || fail "the kernel does not use the Debian partition table"
+fi
+awk -v d="$S" '$2 == d { found = 1 } END { exit found ? 1 : 0 }' /proc/mounts \
+    || fail "$S is a mount point already: the mounts of an earlier job are still there (reboot the box)"
+
+# ---- what kf-install.sh runs in: the squashfs read-only, a writable layer in RAM over it
+mnt() { mount "$@" || fail "mount $* failed: nothing was written"; }
+lower=$R/ro
+if [ -n "${INSTALL_LOWER:-}" ]; then
+    [ -d "$INSTALL_LOWER/usr/lib/systemd/system" ] || fail "INSTALL_LOWER=$INSTALL_LOWER is not the root filesystem"
+    lower=$INSTALL_LOWER
+else
+    mkdir -p "$R/ro"
+    mnt -o loop,ro "$I/rootfs.squashfs" "$R/ro"
+fi
+[ -d "$lower/usr/lib/systemd/system" ] || fail "the squashfs is not the Debian root filesystem"
+mkdir -p "$R/up" "$R/work" "$S"
+mnt -t overlay -o "lowerdir=$lower,upperdir=$R/up,workdir=$R/work" overlay "$S"
+mnt -o rbind /dev "$S/dev"
+mnt -o bind /proc "$S/proc"
+mnt -o bind /sys "$S/sys"
+mnt -t tmpfs -o size=200M tmpfs "$S/run"
+mkdir -p "$S/run/kf-ram/ro" "$S/run/kf-ram/img" "$S/run/lock" "$S/mnt" "$S/run/kf-install"
+mnt -o bind "$lower" "$S/run/kf-ram/ro"
+: >"$S/run/kf-ram/img/rootfs.squashfs"
+mnt -o bind "$I/rootfs.squashfs" "$S/run/kf-ram/img/rootfs.squashfs"
+cp "$I/kf-install.sh" "$S/run/kf-install.sh"
+echo "the squashfs is mounted with a writable layer in RAM; its files for kf-install.sh on http://127.0.0.1:$INSTALL_PORT"
+httpd -f -p 127.0.0.1:$INSTALL_PORT -h "$I" &
+hpid=$!
+sleep 1                              # it listens before kf-install.sh asks for its first file
+
+echo
+echo "=== kf-install.sh in the chroot; from here on its words ==="
+if env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C \
+        KF_RESCUE=1 KF_BASE=http://127.0.0.1:$INSTALL_PORT KF_DISK="$DISK" ${test:+KF_RESCUE_TEST=1} \
+        chroot "$S" /bin/sh /run/kf-install.sh; then
+    code=0
+else
+    code=$?
+fi
+cleanup
+trap - EXIT
+
+if [ "$code" != 0 ]; then
+    [ -n "$keep" ] || rm -f "$I"/*          # what was downloaded is not worth keeping; what was uploaded is
+    echo
+    echo "!! kf-install.sh stopped with exit code $code.  Read what it wrote above: it names the step and says"
+    echo "   whether anything was written.  Fix the cause and start the install again (a second run goes on"
+    echo "   from what the first one left), or put the stock Android back (tools/mainline/install.py restore)."
+    exit "$code"
+fi
+rm -f "$I"/*
+echo
+if [ -n "$test" ]; then
+    echo "done: Debian is installed on the rehearsal disk $DISK.  The eMMC was not touched."
+else
+    echo "done: Debian 13 is installed on the eMMC.  The reboot button at the end of the page starts it."
+fi

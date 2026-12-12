@@ -1,0 +1,34 @@
+# fcitx5's profile for root on the box: /root/.config/fcitx5/profile
+# With the system locale C.UTF-8 fcitx5 starts with a US keyboard only, and the config tool is not
+# installed, so Pinyin (package fcitx5-chinese-addons) has to be added to the default group.
+# Writing this file while fcitx5 runs does nothing: "fcitx5-remote -r" does not reload the profile,
+# and the next save puts the in-memory one back.  Make the running instance do it, in its session:
+#   export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus
+#   gdbus call --session --dest org.fcitx.Fcitx5 --object-path /controller \
+#     --method org.fcitx.Fcitx.Controller1.SetInputMethodGroupInfo "Default" "us" \
+#     "[('keyboard-us',''), ('pinyin','')]"
+#   gdbus call --session --dest org.fcitx.Fcitx5 --object-path /controller \
+#     --method org.fcitx.Fcitx.Controller1.Save
+# It then saves this file itself (below).  Ctrl+Space switches between the keyboard and Pinyin.
+[Groups/0]
+# Group Name
+Name=Default
+# Layout
+Default Layout=us
+# Default Input Method
+DefaultIM=pinyin
+
+[Groups/0/Items/0]
+# Name
+Name=keyboard-us
+# Layout
+Layout=
+
+[Groups/0/Items/1]
+# Name
+Name=pinyin
+# Layout
+Layout=us
+
+[GroupOrder]
+0=Default

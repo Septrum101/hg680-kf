@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+
+/*
+ * HG680-KF, base name of the rescue image for the recovery partition (2026-12-07).
+ *
+ * The release board file under another name: tools/mainline/kf_rescue_build.sh builds it with
+ * VARIANT=rescue and KF_DTS=hi3798mv320-fiberhome-hg680kf-arm64-all-2g-hdmi-bt-dvfs-kfrescue, so
+ * its out/ directory is out-…-kfrescue-rescue and the release set stays as it is.  The image that
+ * goes into the partition is packed by tools/mainline/kf_pack_recovery.py.
+ */
+
+#include "hi3798mv320-fiberhome-hg680kf-arm64-all-2g-hdmi-bt-dvfs.dts"

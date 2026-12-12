@@ -1,0 +1,8 @@
+#!/bin/sh
+# GET: restart the box (what boots then is what bootcmd says).  The answer goes out first.
+. /usr/lib/kf-rescue/common.sh
+cgi
+
+c_json
+printf '{"ok":true}\n'
+( sleep 1; sync; reboot -f ) >/dev/null 2>&1 </dev/null &

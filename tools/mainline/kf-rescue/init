@@ -1,0 +1,93 @@
+#!/bin/sh
+# PID 1 of the HG680-KF rescue system: the BusyBox initramfs of the recovery partition, which the
+# stock U-Boot boots when the board key is held at power-on (GPIO5_2) or the bootloader message in
+# misc says boot-recovery.  Mounts, clears that message (left there, every boot would come back
+# here), starts the web page and telnet, gives eth0 the box's own address (the deviceinfo partition;
+# the kernel's is random), brings it up (DHCP, or the fixed address of the config file) and keeps a
+# root shell on the serial console and on the screen.  Nothing else touches the eMMC: writing is
+# what the page and the shell are asked to do.
+export PATH=/bin:/usr/bin:/usr/sbin
+export PS1='kf-rescue# '           # printed as it is: this BusyBox's ash has no prompt expansion
+# Kernel messages through the console land in the middle of whatever the shell prints; keep errors and worse only.
+dmesg -n 4
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mknod -m 600 /dev/console c 5 1 2>/dev/null
+mkdir -p /dev/pts /dev/shm /tmp /run /mnt/root
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
+mkdir -p /run/kf-rescue/stage
+hostname -F /etc/hostname
+
+. /usr/lib/kf-rescue/common.sh
+echo 1 >/sys/class/leds/green/brightness 2>/dev/null     # both lights on: the rescue system runs
+bcb_clear
+# The Ethernet PHY and its MAC: a normal boot has bootcmd write their registers before
+# anything else, the recovery path nothing -- see common.sh.  Before eth0 is opened, never after.
+fephy_wake
+# The GMAC driver looked for the PHY once, when it probed at boot -- before this ran.  The PHY
+# was in reset then unless a bootloader command had woken it, and a PHY in reset answers 0 over
+# MDIO: the probe registers it with ID 0 and eth0 passes nothing.  When the PHY's ID is not
+# known, pulse its reset and probe the driver again (common.sh: the details, and what this does
+# not cure in the driver).
+if ! mdio_phy_ok; then
+    fephy_reprobe
+fi
+# The box's own Ethernet address, from its deviceinfo partition (common.sh: box_mac) -- here, where
+# the interface has never been opened.  The kernel gave it a random one: the board file holds none.
+mac=$(box_mac)
+macnote="a random address (the deviceinfo partition gave none)"
+if [ -n "$mac" ]; then
+    if ifconfig eth0 hw ether "$mac" 2>/tmp/eth0-mac.err \
+            && [ "$(cat /sys/class/net/eth0/address 2>/dev/null)" = "$mac" ]; then
+        echo "eth0: $mac, the box's own address from the deviceinfo partition"
+        macnote="$mac, its own (the deviceinfo partition)"
+    else
+        echo "eth0: the address $mac could not be set ($(tr '\n' ' ' </tmp/eth0-mac.err)$(cat /sys/class/net/eth0/address 2>/dev/null))"
+    fi
+fi
+
+# The page and telnet first: they do not need an address.  udhcpc stays in the background and
+# renews; after 15 s without an address comes the fixed one.
+httpd -f -p 80 -h /www &            # in the foreground of its own process: the pid file is
+echo $! >/run/httpd.pid              # how a test run stops it (the real one starts like this)
+telnetd -p 23 -l /bin/sh
+ip link set lo up
+if ! ip link set eth0 up 2>/tmp/eth0-up.err; then
+    echo "eth0: cannot be brought up: $(tr '\n' ' ' </tmp/eth0-up.err)"
+fi
+(udhcpc -i eth0 -n -t 6 -T 2 -s /etc/udhcpc.script >/tmp/udhcpc.log 2>&1) &
+how=dhcp
+n=0
+while [ "$n" -lt 15 ] && ! ip -4 -o addr show dev eth0 2>/dev/null | grep -q ' inet '; do
+    sleep 1
+    n=$((n + 1))
+done
+if ! ip -4 -o addr show dev eth0 2>/dev/null | grep -q ' inet '; then
+    echo "udhcpc: no lease on eth0 ($(tail -n 3 /tmp/udhcpc.log | tr '\n' ' '))"
+    ip addr add "$FALLBACK_IP" dev eth0
+    [ -n "${FALLBACK_GW:-}" ] && ip route add default via "$FALLBACK_GW" dev eth0 2>/dev/null
+    how="the fixed address, no DHCP server answered"
+fi
+address=$(ip -4 -o addr show dev eth0 | awk '{ print $4 }')
+[ -n "$address" ] || address=none
+
+{
+    echo
+    echo "HG680-KF rescue system  ($(cat /etc/kf-rescue-version 2>/dev/null))"
+    echo "kernel $(uname -r)  ($(cat /proc/device-tree/model 2>/dev/null))"
+    echo "eth0 $address ($how); address $macnote"
+    if [ "$(disk_ro)" = 0 ]; then echo "eMMC writable"; else echo "eMMC READ-ONLY in this kernel"; fi
+    echo "Web page  http://${address%%/*}/        shell  telnet ${address%%/*}  (root, no password)"
+    echo "This console is a root shell too.  'reboot -f' restarts the box: it never powers off."
+    echo
+} >/etc/issue
+cat /etc/issue
+
+while :; do
+    setsid cttyhack sh -i </dev/console >/dev/console 2>&1
+    sleep 1
+done
